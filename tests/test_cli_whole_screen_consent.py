@@ -234,8 +234,8 @@ def test_remote_self_hosted_decider_origin_is_part_of_consent_key(tmp_path):
         runs_dir=str(tmp_path / "runs"),
     )
     assert consent.consent_key(provider, cfg_a) != consent.consent_key(provider, cfg_b)
-    assert "decider-a.example.net" in consent.consent_key(provider, cfg_a)
-    assert "decider-b.example.net" in consent.consent_key(provider, cfg_b)
+    assert consent.consent_key(provider, cfg_a).endswith("@https://decider-a.example.net:11434/v1")
+    assert consent.consent_key(provider, cfg_b).endswith("@https://decider-b.example.net:11434/v1")
 
     ok_a, src_a = consent.ensure_whole_screen_consent(provider, cfg_a, ask=lambda _: "y", emit=lambda _: None)
     assert ok_a and src_a == "prompt"
