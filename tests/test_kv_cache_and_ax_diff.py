@@ -552,6 +552,8 @@ def test_safety_gate_and_done_state_always_see_complete_live_table_on_diff_turns
 def test_done_state_sees_unchanged_rows_omitted_from_diff_turn(monkeypatch):
     """done_state must still inspect unchanged rows omitted from Turn 2's diff."""
     as_brain_host(monkeypatch, "macos")
+    # Keep the prompt clock distinct from the timer value omitted by the diff.
+    monkeypatch.setattr(prompt_mod, "_clock", lambda: datetime(2026, 12, 30, 12, 34, tzinfo=timezone.utc))
     rows = [
         _row(1, "Start"),
         _row(2, "Timer readout", role="AXStaticText", value="15:00"),
