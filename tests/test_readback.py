@@ -1012,3 +1012,50 @@ def test_after_a_read_back_the_settle_does_not_trust_the_frame_it_waited_through
     assert on and on[0]["trust_first"] is False
     off = _settle_rules(monkeypatch, False)
     assert off and off[0]["trust_first"] is True  # read-back off: the settle as before
+
+
+def test_early_probe_and_delayed_redraw_use_the_same_budget(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(rb, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    async def sleep(s):
+        clock[0] += s
+
+    async def read():
+        if clock[0] < ready:
+            return None if clock[0] < 0.1 else [{**FIELD, "value": ""}]
+        return [{**FIELD, "value": "Lunch"}]
+
+    for ready in (0.0, 0.11, 0.72, 0.76, 0.78, 1.0):
+        clock[0] = 0.0
+        # A pending focus report can leave the pre-action table unavailable.
+        before = None if ready == 0.11 else [FIELD]
+        ctx = rb.Context(read, lambda: False, lambda: 0, before, 0, FIELD, sleep=sleep)
+        out = asyncio.run(rb.read_back("text", "type", "Lunch", ctx))
+        assert out.status == (rb.OK if ready < ctx.wait_s else rb.FAILED)
+        assert out.waited_s <= ctx.wait_s
+        if not ready:
+            assert out.reads == 1 and out.waited_s <= 0.06
+        elif ready <= 0.11:
+            assert out.reads == 2 and out.waited_s < 0.2
+        else:
+            assert out.waited_s >= 0.72
+
+
+def test_finder_hidden_files_shortcut_on_empty_desktop_does_not_invite_a_retry():
+    from freefall.brain.loop import Brain
+    from freefall.commands import parse_line
+
+    for app in ("Finder", "Safari"):
+        me = _outcome_brain(read_back_stop_on_change=True)
+        me.frontmost_app = lambda app=app: app
+        change = rb.Readback(rb.FAILED, "change", note="did nothing", feedback="did nothing")
+        note = asyncio.run(
+            Brain._readback_outcome(me, parse_line("press cmd+shift+."), change, SimpleNamespace(extra={}), None)
+        )
+        assert me._refused_turn
+        if app == "Finder":
+            assert "did nothing" not in note + me.feedback[0]
+            assert "cmd+shift+h" in me.feedback[0]
+        else:
+            assert "did nothing" in note
