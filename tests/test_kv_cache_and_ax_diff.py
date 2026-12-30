@@ -465,6 +465,11 @@ def test_loop_ax_diffs_and_auto_reanchor_on_cadence_window_change_and_large_delt
 
     # Telemetry logged cached_tokens / cache_read_input_tokens cleanly in turn_done events.
     events = [json.loads(line) for line in tele.path.read_text(encoding="utf-8").splitlines()]
+    # A scorer resolves each press against that turn alone. An unchanged
+    # row must survive a diff, even when its number named another control before.
+    turns = [e["context"] for e in events if e["type"] == "turn"]
+    assert '#11 button "WebLink 11"' in turns[9]
+    assert '#11 button "Row 11"' not in turns[9]
     turn_dones = [e for e in events if e.get("type") == "turn_done"]
     assert len(turn_dones) == 10
     assert turn_dones[0]["cached_tokens"] == 0
