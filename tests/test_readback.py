@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import time
+from functools import partial
 from types import SimpleNamespace
 
 from freefall.brain import BrainConfig
@@ -200,7 +201,21 @@ def test_slider_moved_and_not_moved():
     assert rb.judge_value("press right", None, SLIDER).status == rb.UNREAD
 
 
-def test_read_back_finds_the_slider_again_by_role_and_name():
+def _use_readback_clock(monkeypatch):
+    # Advance only the read-back clock so scheduler delays cannot consume the final probe.
+    now = 0.0
+
+    async def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(rb, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(rb, "Context", partial(rb.Context, sleep=sleep))
+
+
+def test_read_back_finds_the_slider_again_by_role_and_name(monkeypatch):
+    _use_readback_clock(monkeypatch)
+
     async def read():
         return [{"role": "AXButton", "title": "Mute"}, {**SLIDER, "value": "25"}]
 
@@ -312,7 +327,9 @@ def test_did_nothing_is_feedback_only_unless_its_flag_is_on(monkeypatch):
     assert "(ok, did nothing)" in told
 
 
-def test_with_its_flag_did_nothing_ends_the_turn_and_never_a_done():
+def test_with_its_flag_did_nothing_ends_the_turn_and_never_a_done(monkeypatch):
+    _use_readback_clock(monkeypatch)
+    monkeypatch.setattr(rb, "_moved", lambda ctx: False)  # No frame change in this scenario.
     brain, provider, backend, reads = _brain(
         ['click 10 10\npress return\ndone "saved"\n', 'done "ok"\n'], read_back=True, read_back_stop_on_change=True
     )
@@ -486,7 +503,8 @@ def test_m6_done_checks_never_see_a_read_back_note():
     assert not any("read back" in c for c in brain.confirmed)
 
 
-def test_a_switch_is_judged_by_its_own_value_and_never_told_to_try_another_way():
+def test_a_switch_is_judged_by_its_own_value_and_never_told_to_try_another_way(monkeypatch):
+    _use_readback_clock(monkeypatch)
     box = {"role": "AXCheckBox", "title": "Dark", "value": "0"}
     still = rb.judge_toggle("press #4", box, dict(box))
     assert still.failed and still.kind == "change"
