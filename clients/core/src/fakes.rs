@@ -2,13 +2,15 @@
 //! recorder. They run on any OS and never touch the real screen, pointer or
 //! keyboard, so the whole client is testable on a Mac.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input, Overlay};
+use crate::draw::DrawItem;
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
+use crate::protocol::brain::DrawEvent;
 use crate::protocol::{AxElement, DisplayInfo, Mode};
 
 /// 1280x800 JPEG: white, a blue button-sized block in the middle.
@@ -250,6 +252,36 @@ impl ProcessProbe for FakeProbe {
     }
 }
 
+/// A drawing layer that records what the session showed and lets a test
+/// inject user events (cleared, dismissed, moved, paused, resumed).
+pub struct FakeOverlay {
+    pub visible: bool,
+    pub paused: Rc<Cell<bool>>,
+    pub pointer: Rc<RefCell<Option<(f64, f64)>>>,
+    /// The latest snapshot `sync` was given.
+    pub synced: Rc<RefCell<Vec<DrawItem>>>,
+    /// Events the overlay hands the session on the next poll.
+    pub events: Rc<RefCell<Vec<DrawEvent>>>,
+}
+
+impl Overlay for FakeOverlay {
+    fn visible_in_frames(&self) -> bool {
+        self.visible
+    }
+    fn paused(&self) -> bool {
+        self.paused.get()
+    }
+    fn pointer(&self) -> Option<(f64, f64)> {
+        *self.pointer.borrow()
+    }
+    fn sync(&mut self, items: &[DrawItem]) {
+        *self.synced.borrow_mut() = items.to_vec();
+    }
+    fn take_events(&mut self) -> Vec<DrawEvent> {
+        std::mem::take(&mut *self.events.borrow_mut())
+    }
+}
+
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
     pub windows: Rc<RefCell<Vec<WindowInfo>>>,
@@ -273,11 +305,25 @@ pub struct FakeHandles {
     pub opens_during_grab: Rc<RefCell<Vec<[f64; 4]>>>,
     pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
     pub shows_input: Rc<RefCell<bool>>,
+    pub overlay_synced: Rc<RefCell<Vec<DrawItem>>>,
+    pub overlay_events: Rc<RefCell<Vec<DrawEvent>>>,
+    pub overlay_paused: Rc<Cell<bool>>,
+    pub overlay_pointer: Rc<RefCell<Option<(f64, f64)>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
 /// app instance and lists one window for it; it is also alive in the probe.
 pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
+    backends_inner(target, false, false)
+}
+
+/// Fake backends with a drawing layer (`draw`, and `draw.visible` when
+/// `visible` is true), so draw lines and draw.event can be tested.
+pub fn backends_with_overlay(target: Option<TargetBinding>, visible: bool) -> (Backends, FakeHandles) {
+    backends_inner(target, true, visible)
+}
+
+fn backends_inner(target: Option<TargetBinding>, overlay: bool, visible: bool) -> (Backends, FakeHandles) {
     let mut capture = FakeCapture::new();
     let probe = FakeProbe::default();
     if let Some(t) = target {
@@ -292,6 +338,19 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let ax = FakeAccessibility::default();
     let input = FakeInput::default();
     capture.posted = Some(input.posted.clone());
+    let overlay_synced = Rc::new(RefCell::new(Vec::new()));
+    let overlay_events = Rc::new(RefCell::new(Vec::new()));
+    let overlay_paused = Rc::new(Cell::new(false));
+    let overlay_pointer = Rc::new(RefCell::new(None));
+    let overlay_backend: Option<Box<dyn Overlay>> = overlay.then(|| {
+        Box::new(FakeOverlay {
+            visible,
+            paused: overlay_paused.clone(),
+            pointer: overlay_pointer.clone(),
+            synced: overlay_synced.clone(),
+            events: overlay_events.clone(),
+        }) as Box<dyn Overlay>
+    });
     let handles = FakeHandles {
         windows: capture.windows.clone(),
         grabs: capture.grabs.clone(),
@@ -314,6 +373,10 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         opens_during_grab: capture.opens_during_grab.clone(),
         hidden: capture.hidden.clone(),
         shows_input: capture.shows_input.clone(),
+        overlay_synced,
+        overlay_events,
+        overlay_paused,
+        overlay_pointer,
     };
     (
         Backends {
@@ -321,6 +384,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
             ax: Box::new(ax),
             input: Box::new(input),
             probe: Box::new(probe),
+            overlay: overlay_backend,
         },
         handles,
     )

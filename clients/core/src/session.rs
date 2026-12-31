@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends, TypedCheck};
+use crate::backend::{AxAction, Backends, OverlayChange, TypedCheck};
+use crate::draw::{self, DrawBoard, DrawItem, DrawPlacement, DrawShape, DrawSpec};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -19,7 +20,7 @@ use crate::plan::{self, Mapping};
 use crate::privacy::{self, AxNode, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::brain::AxFocus;
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent, EVENT_TAG};
 use crate::transport::{Incoming, Transport, deadline_after};
 use crate::typed::without_typed_text;
 
@@ -31,6 +32,10 @@ pub struct ClientConfig {
     pub scope: CaptureScope,
     pub drive_consent: bool,
     pub confirm: ConfirmPolicy,
+    /// Whether the user lets the brain ask before risky actions
+    /// (`--confirmations off` sends false: the brain asks only before quit
+    /// and close shortcuts). True by default, as on macOS.
+    pub confirmations: bool,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
@@ -51,6 +56,7 @@ impl ClientConfig {
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
+            confirmations: true,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
             hide_password_managers: true,
@@ -90,6 +96,13 @@ fn another_freefall(error: String) -> String {
 
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
+
+/// Asks the user about a `confirm.request` line. Receives the request, the
+/// clamped wait in seconds (`confirm_wait`), and an `idle` callback the asker
+/// calls while waiting: it reads the brain socket (keepalive) and watches the
+/// user's input; false means stop waiting (Esc twice, or stopped). None or
+/// Some(false) denies. None (the handler itself): the `--confirm` policy.
+pub type ConfirmAsk = Box<dyn FnMut(&ConfirmRequest, f64, &mut dyn FnMut() -> bool) -> Option<bool>>;
 
 /// Names the planner and users give the apps the real set shares, by the
 /// process name a session binds (`--private`): the planner writes
@@ -202,6 +215,18 @@ struct InputRefusal {
     hint: &'static str,
 }
 
+/// A rectangle in frame pixels of `mapping` to global points.
+fn frame_rect_to_global(m: &Mapping, [x, y, w, h]: [i64; 4]) -> [f64; 4] {
+    let sx = m.region[2] / f64::from(m.frame[0]);
+    let sy = m.region[3] / f64::from(m.frame[1]);
+    [
+        m.region[0] + x as f64 * sx,
+        m.region[1] + y as f64 * sy,
+        w as f64 * sx,
+        h as f64 * sy,
+    ]
+}
+
 /// A posted line's `observed` with its typed-text read-back (public #3454):
 /// `verified: true` when a fresh read showed the text, `verified: false` and
 /// `unverified: <reason>` when the text went out but nothing showed that it
@@ -299,6 +324,11 @@ pub struct Client<T: Transport> {
     /// The hold reported in `client.state` while the Private-mode target has
     /// no window on screen: the reason and since when (public #3401).
     frames_held: Option<(String, f64)>,
+    /// Asks the user about confirmations (terminal prompt, overlay). None:
+    /// the `--confirm` policy answers.
+    confirm_ask: Option<ConfirmAsk>,
+    /// The drawings on the overlay (`draw` lines), never posted as input.
+    draw: DrawBoard,
 }
 
 /// `frames_held` while the Private-mode target has no window on screen. X11
@@ -346,6 +376,8 @@ impl<T: Transport> Client<T> {
             reported_focus: None,
             unread: VecDeque::new(),
             frames_held: None,
+            confirm_ask: None,
+            draw: DrawBoard::new(),
         }
     }
 
@@ -410,6 +442,15 @@ impl<T: Transport> Client<T> {
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
+        if let Some(overlay) = self.b.overlay.as_ref() {
+            capabilities.push("draw".into());
+            // Drawings are in full-screen frames when the layer is captured;
+            // Private mode captures only the bound app's windows, so the
+            // layer is never in those frames (macOS `ClientSession`).
+            if overlay.visible_in_frames() && matches!(self.cfg.scope, CaptureScope::FullScreen { .. }) {
+                capabilities.push("draw.visible".into());
+            }
+        }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -430,7 +471,8 @@ impl<T: Transport> Client<T> {
             },
             target_app,
             capabilities,
-            drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            drive_consent: Some(self.cfg.drive_consent),
+            confirmations: (!self.cfg.confirmations).then_some(false),
             platform: self.cfg.platform.clone(),
             owner_nonce: None,
             owner_proof: None,
@@ -633,6 +675,8 @@ impl<T: Transport> Client<T> {
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        self.tick_draw();
+        self.flush_draw_events()?;
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
         let incoming = match self.unread.pop_front() {
@@ -641,13 +685,18 @@ impl<T: Transport> Client<T> {
         };
         let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
-            None => return self.run_queue().map(|_| None),
+            None => {
+                let res = self.run_queue();
+                self.flush_draw_events()?;
+                return res.map(|_| None);
+            }
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
         self.handle(&event)?;
+        self.flush_draw_events()?;
         Ok(Some(event))
     }
 
@@ -673,7 +722,28 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = if self.stopped {
+                    false
+                } else if let Some(mut ask) = self.confirm_ask.take() {
+                    let wait_s = safety::confirm_wait(r.countdown_s, 10.0);
+                    let answer = {
+                        let mut idle = || -> bool {
+                            self.keep_alive(Duration::from_millis(20));
+                            match self.poll_user() {
+                                Ok(Decision::KillAll) => false,
+                                Ok(_) => !self.stopped,
+                                Err(_) => false,
+                            }
+                        };
+                        ask(r, wait_s, &mut idle)
+                    };
+                    self.confirm_ask = Some(ask);
+                    // Timeout, end of input, no terminal or an idle callback
+                    // that returned false: deny, the safe answer.
+                    answer == Some(true) && !self.stopped
+                } else {
+                    self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped
+                };
                 // The summary is the line asked about: a typed value prints as its length.
                 self.log
                     .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
@@ -781,7 +851,20 @@ impl<T: Transport> Client<T> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
-        let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        // Draw lines are parsed with the frame they were written for (bounds
+        // checks). The mapping falls back to the newest frame, as on macOS.
+        let draw_mapping = self.draw_mapping(c);
+        let line = lines::parse_frame(
+            &c.line,
+            draw_mapping.map(|m| (m.frame[0] as i64, m.frame[1] as i64)),
+        )
+        .map_err(|e| format!("bad_command: {e}"))?;
+        if let Line::Clear = line {
+            return self.run_clear();
+        }
+        if let Line::Draw(spec) = line {
+            return self.run_draw(c, spec);
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
@@ -971,6 +1054,13 @@ impl<T: Transport> Client<T> {
         self.monitor = Some(monitor);
     }
 
+    /// Ask the user about `confirm.request` lines instead of answering by
+    /// the `--confirm` policy (the terminal prompt of a real run, or an
+    /// overlay in the app).
+    pub fn set_confirm_ask(&mut self, ask: ConfirmAsk) {
+        self.confirm_ask = Some(ask);
+    }
+
     /// Feed everything the user did since the last poll to the session.
     /// Returns the strongest decision (KillAll over Interrupt over Ignore).
     pub fn poll_user(&mut self) -> Result<Decision, String> {
@@ -1029,15 +1119,265 @@ impl<T: Transport> Client<T> {
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
 
+    /// The mapping a draw line is placed with: the frame it names, else the
+    /// newest frame (Swift `cmd.frame_seq.flatMap { frames[$0] } ?? latest`).
+    fn draw_mapping(&self, c: &WireCommand) -> Option<Mapping> {
+        let named = c
+            .frame_seq
+            .or(c.seq)
+            .and_then(|seq| self.frames.iter().find(|(s, _)| *s == seq).map(|(_, m)| *m));
+        named.or_else(|| self.frames.back().map(|(_, m)| *m))
+    }
+
+    /// Show the current drawings on the overlay (a no-op without one).
+    fn sync_overlay(&mut self) {
+        if self.b.overlay.is_none() {
+            return;
+        }
+        let items = self.draw.items.clone();
+        if let Some(o) = self.b.overlay.as_mut() {
+            o.sync(&items);
+        }
+    }
+
+    /// Drop drawings that have faded out and redraw the overlay when any went.
+    fn tick_draw(&mut self) {
+        let before = self.draw.items.len();
+        self.draw.expire(Instant::now());
+        if self.draw.items.len() != before {
+            self.sync_overlay();
+        }
+    }
+
+    /// Send the user's drawing actions (`draw.event`) the overlay collected.
+    fn flush_draw_events(&mut self) -> Result<(), String> {
+        let (changes, events) = match self.b.overlay.as_mut() {
+            Some(o) => (o.take_changes(), o.take_events()),
+            None => return Ok(()),
+        };
+        let mut changed = false;
+        for ch in changes {
+            match ch {
+                OverlayChange::Clear => {
+                    self.draw.clear();
+                    changed = true;
+                }
+                OverlayChange::Dismiss { name, index } => {
+                    if let Some(name) = name {
+                        if self.draw.dismiss(&name).is_some() {
+                            changed = true;
+                        }
+                    } else if index < self.draw.items.len() {
+                        self.draw.items.remove(index);
+                        changed = true;
+                    }
+                }
+                OverlayChange::DismissWindow { window } => {
+                    if !self.draw.dismiss_window(window).is_empty() {
+                        changed = true;
+                    }
+                }
+                OverlayChange::Paused(true) => {
+                    self.draw.clear();
+                    changed = true;
+                }
+                OverlayChange::Paused(false) => {}
+            }
+        }
+        if changed {
+            self.sync_overlay();
+        }
+        for mut e in events {
+            if let Some(ids) = &mut e.ids {
+                if ids.len() > 32 {
+                    ids.truncate(32);
+                }
+                if ids.is_empty() {
+                    e.ids = None;
+                }
+            }
+            self.send(ev::DRAW_EVENT, &e)?;
+        }
+        Ok(())
+    }
+
+    /// The display containing `point` (global points), else the first.
+    fn display_bounds_at(&self, point: (f64, f64)) -> Option<[f64; 4]> {
+        let displays = self.b.capture.displays();
+        let bounds: Vec<[f64; 4]> = displays
+            .iter()
+            .filter_map(|d| self.b.capture.display_bounds(d.id))
+            .collect();
+        bounds
+            .iter()
+            .copied()
+            .find(|b| point.0 >= b[0] && point.0 <= b[0] + b[2] && point.1 >= b[1] && point.1 <= b[1] + b[3])
+            .or_else(|| bounds.first().copied())
+    }
+
+    /// `clear`: wipe every drawing (the model's clear, no `draw.event`).
+    fn run_clear(&mut self) -> Result<Value, String> {
+        self.draw.clear();
+        self.sync_overlay();
+        Ok(json!({ "via": "overlay" }))
+    }
+
+    /// A draw line: place it, check it (paused, password fields, limits), show
+    /// it on the overlay, then acknowledge `via: overlay`. Never posts input
+    /// and runs in every mode, Guide included. Without an overlay the line is
+    /// parsed and acknowledged, as on macOS (`runDraw` with `overlay == nil`).
+    fn run_draw(&mut self, c: &WireCommand, spec: DrawSpec) -> Result<Value, String> {
+        // `#N` drawings resolve and re-check the element before anything is drawn.
+        let mut element: Option<(AxElement, Mapping)> = None;
+        if let Some(n) = spec.element {
+            let target = self.binding().ok_or("no_target_app")?;
+            let r = c.element.as_ref().ok_or("stale_target")?;
+            if r.n != n {
+                return Err("stale_target".into());
+            }
+            let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
+            let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
+            let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
+            let tree = self.b.ax.tree(target, m.region, m.frame)?;
+            let (now, _) = privacy::element_table(&tree, target, m.frame);
+            let same = |e: &AxElement| {
+                e.role == el.role
+                    && (
+                        e.title.as_ref(),
+                        e.label.as_ref(),
+                        e.placeholder.as_ref(),
+                        e.id.as_ref(),
+                    ) == (
+                        el.title.as_ref(),
+                        el.label.as_ref(),
+                        el.placeholder.as_ref(),
+                        el.id.as_ref(),
+                    )
+                    && (e.x - el.x).abs() <= 1
+                    && (e.y - el.y).abs() <= 1
+                    && (e.w - el.w).abs() <= 1
+                    && (e.h - el.h).abs() <= 1
+            };
+            let current = now.into_iter().find(same).ok_or("stale_target")?;
+            element = Some((current, m));
+        }
+        if self.b.overlay.is_none() {
+            return Ok(json!({ "via": "overlay" }));
+        }
+        let mapping = self.draw_mapping(c);
+        if spec.shape == DrawShape::Erase {
+            if let Some(name) = spec.id.as_deref() {
+                self.draw.erase(name);
+            } else if let Some(m) = mapping
+                && let Some(place) = draw::place(&spec, &m)
+            {
+                self.draw.erase_touching(place.rect);
+            }
+            self.sync_overlay();
+            return Ok(json!({ "via": "overlay" }));
+        }
+        let pointer = match self.b.overlay.as_ref().and_then(|o| o.pointer()) {
+            Some(p) => p,
+            None => match mapping {
+                Some(m) => (m.region[0] + m.region[2] / 2.0, m.region[1] + m.region[3] / 2.0),
+                None => self
+                    .b
+                    .capture
+                    .displays()
+                    .first()
+                    .map(|d| (d.origin[0] + d.width_pt / 2.0, d.origin[1] + d.height_pt / 2.0))
+                    .unwrap_or((0.0, 0.0)),
+            },
+        };
+        let element_rect = element
+            .as_ref()
+            .map(|(el, m)| frame_rect_to_global(m, [el.x, el.y, el.w, el.h]));
+        let mut guess = pointer;
+        if let Some(rect) = element_rect {
+            guess = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        } else if let Some(m) = mapping
+            && spec.nums.len() >= 2
+            && let Ok(g) = m.to_global(spec.nums[0], spec.nums[1])
+        {
+            guess = g;
+        }
+        let bounds = self.display_bounds_at(guess);
+        let placed = if let Some(rect) = element_rect {
+            draw::place_on_element(&spec, rect, bounds)
+        } else if let Some(m) = mapping {
+            draw::place(&spec, &m)
+        } else {
+            None
+        };
+        let placed = match placed {
+            Some(p) => p,
+            None if spec.shape == DrawShape::Answer => DrawPlacement {
+                rect: [pointer.0, pointer.1, 0.0, 0.0],
+                points: Vec::new(),
+                anchor: pointer,
+            },
+            None => return Err("no_frame_mapping".into()),
+        };
+        if self.b.overlay.as_ref().is_some_and(|o| o.paused()) {
+            return Err("draw_paused: the user turned drawing off".into());
+        }
+        // Never over a password field: only the bound target's tree is read,
+        // and only secure roles' frames, never their values.
+        let free = spec.shape == DrawShape::Answer && spec.nums.is_empty() && spec.element.is_none();
+        let mut fields: Vec<[f64; 4]> = Vec::new();
+        if !free
+            && let Some(target) = self.binding()
+            && let Some(m) = self.frames.back().map(|(_, m)| *m).or(mapping)
+            && let Ok(tree) = self.b.ax.tree(target, m.region, m.frame)
+        {
+            fields = privacy::secure_rects(&tree, target)
+                .into_iter()
+                .map(|r| frame_rect_to_global(&m, r))
+                .collect();
+        }
+        if draw::covers_secure_field(&placed, spec.shape, &fields) {
+            return Err("draw_secure_field: never drawn over a password field".into());
+        }
+        let now = Instant::now();
+        let draw_time = if spec.shape.is_ink() || spec.shape == DrawShape::Stroke {
+            let speed = spec.speed.unwrap_or(match spec.shape {
+                DrawShape::Marker => 900,
+                DrawShape::Stroke => 1400,
+                _ => 700,
+            }) as f64;
+            draw::polyline_duration(&placed.points, speed)
+        } else {
+            0.45
+        };
+        let until = if spec.keep || spec.shape == DrawShape::Answer {
+            None
+        } else {
+            Some(now + Duration::from_secs_f64(draw_time + draw::LIFE))
+        };
+        let item = DrawItem {
+            spec,
+            place: placed,
+            start: now,
+            until,
+            draw_time,
+            window: None,
+            on_element: element.is_some(),
+        };
+        self.draw.expire(now);
+        self.draw.add(item)?;
+        self.sync_overlay();
+        Ok(json!({ "via": "overlay" }))
+    }
+
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
         let target = self.binding().ok_or("no_target_app")?;
-        let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
+        let r = c.element.as_ref().ok_or("stale_target")?;
         let n = match line {
             Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } => *n,
             _ => unreachable!(),
         };
         if n != r.n {
-            return Err("bad_command: element id differs from the table reference".into());
+            return Err("stale_target".into());
         }
         let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
         let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
@@ -1144,6 +1484,21 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
+        // One Esc wipes the drawings (the brain hears it), as on macOS
+        // (`escapePressed`); Esc twice still stops everything below.
+        if e.tag != EVENT_TAG
+            && let crate::safety::UserEventKind::KeyDown { escape: true } = e.kind
+            && !self.draw.items.is_empty()
+        {
+            let names: Vec<String> = self.draw.clear().into_iter().filter_map(|it| it.spec.id).collect();
+            self.sync_overlay();
+            let event = crate::protocol::brain::DrawEvent {
+                kind: crate::protocol::brain::DrawKind::Cleared,
+                ids: if names.is_empty() { None } else { Some(names) },
+                by: Some(crate::protocol::brain::DrawBy::User),
+            };
+            self.send(ev::DRAW_EVENT, &event)?;
+        }
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
@@ -1188,7 +1543,7 @@ impl<T: Transport> Client<T> {
             held,
             frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
             pointer,
-            drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
+            drive_consent: Some(self.cfg.drive_consent),
             ax_focus: self.reported_focus.clone(),
             frames_held: self.frames_held.as_ref().map(|(why, _)| why.clone()),
             frames_held_since: self.frames_held.as_ref().map(|(_, since)| *since),

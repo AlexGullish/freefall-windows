@@ -6,6 +6,8 @@ pub mod capture;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;
+pub mod overlay;
+pub mod overlay_paint;
 pub mod probe;
 
 use freefall_client_core::backend::Backends;
@@ -175,5 +177,6 @@ pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backe
         ax: Box::new(ax::WinAx::new(background)?),
         input: Box::new(input::WinInput::default()),
         probe: Box::new(probe::WinProbe),
+        overlay: Some(Box::new(overlay::WinOverlay::new()?)),
     })
 }

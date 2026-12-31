@@ -16,6 +16,15 @@
   <a href="https://github.com/walidboulanouar/freefall/releases"><img src="https://img.shields.io/badge/Linux-preview-555555" alt="Linux preview"></a>
 </p>
 
+<blockquote>
+<p><b>Windows-supported fork.</b> This repository is a Windows-focused fork of
+<a href="https://github.com/walidboulanouar/freefall">walidboulanouar/freefall</a>
+that brings the Windows client closer to macOS parity: Drive consent, terminal
+confirmations and the real click-through drawing overlay. Upstream remains the
+official Freefall project for releases, website and macOS/Linux. See
+<a href="FORK.md">FORK.md</a> for fork scope, Windows status and upstream sync.</p>
+</blockquote>
+
 <p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
 
 <p align="center">

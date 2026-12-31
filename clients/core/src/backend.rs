@@ -1,8 +1,10 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
+use crate::draw::DrawItem;
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
+use crate::protocol::brain::DrawEvent;
 use crate::protocol::{AxElement, DisplayInfo, Mode};
 
 /// One encoded frame.
@@ -126,10 +128,59 @@ pub trait Input {
     }
 }
 
+/// A change the user made on the drawing layer itself, applied to the
+/// session's board before the matching `draw.event` goes to the brain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlayChange {
+    /// The user cleared every drawing.
+    Clear,
+    /// The user dismissed the drawing at `index` in the last snapshot (or
+    /// named `name`).
+    Dismiss { name: Option<String>, index: usize },
+    /// The user erased every drawing that followed `window`.
+    DismissWindow { window: u64 },
+    /// The user paused (`true`) or resumed (`false`) drawing.
+    Paused(bool),
+}
+
+/// The drawing layer on the user's screen (`x-draw`): shapes, ink and the
+/// answer card, never posting input. A client without one leaves
+/// `Backends::overlay` as `None` and does not advertise the `draw` capability.
+pub trait Overlay {
+    /// Whether drawings are let into captured frames (`draw.visible`). A
+    /// click-through layer is normally not captured, so false unless the
+    /// backend composites it into frames on purpose.
+    fn visible_in_frames(&self) -> bool {
+        false
+    }
+    /// The user turned drawing off: new lines are refused with `draw_paused`.
+    fn paused(&self) -> bool {
+        false
+    }
+    /// The pointer in global points, for a free `answer` card. None: the
+    /// client falls back to the frame's centre.
+    fn pointer(&self) -> Option<(f64, f64)> {
+        None
+    }
+    /// Render this snapshot of the drawings (called after every change).
+    fn sync(&mut self, _items: &[DrawItem]) {}
+    /// What the user did on the layer since the last call (`draw.event`).
+    fn take_events(&mut self) -> Vec<DrawEvent> {
+        Vec::new()
+    }
+    /// Board changes matching those events, applied before the session
+    /// re-syncs the layer (the user erased, dismissed or paused on it).
+    fn take_changes(&mut self) -> Vec<OverlayChange> {
+        Vec::new()
+    }
+}
+
 /// Every OS seam a client needs, boxed so the session is OS-neutral.
 pub struct Backends {
     pub capture: Box<dyn Capture>,
     pub ax: Box<dyn Accessibility>,
     pub input: Box<dyn Input>,
     pub probe: Box<dyn ProcessProbe>,
+    /// The drawing layer; None when the client has none.
+    pub overlay: Option<Box<dyn Overlay>>,
 }

@@ -224,6 +224,61 @@ fn wait_for_answer(rx: &std::sync::mpsc::Receiver<Option<String>>, idle: &mut dy
     }
 }
 
+/// Ask for a risky action on stderr and read the answer from stdin, waiting at
+/// most `wait_s` seconds. Enter, `y` and `yes` approve; `n`, `no`, end of
+/// input, no terminal, a timeout or `idle` returning false (the user pressed
+/// Esc, or stopped everything) deny. `idle` runs every 50 ms while waiting
+/// so the session can keep reading the brain socket and watching the user.
+pub fn ask_terminal_confirm(
+    summary: &str,
+    wait_s: f64,
+    idle: &mut dyn FnMut() -> bool,
+) -> Option<bool> {
+    if !std::io::stdin().is_terminal() {
+        return None;
+    }
+    let seconds = if wait_s.is_finite() && wait_s > 0.0 { wait_s } else { 10.0 };
+    eprint!(
+        "Freefall asks to run: {summary}\nPress Enter to allow, or n then Enter to deny [{seconds:.0}s]: "
+    );
+    let _ = std::io::stderr().flush();
+    let (tx, rx) = channel();
+    std::thread::Builder::new()
+        .name("confirm-answer".into())
+        .spawn(move || {
+            let mut line = String::new();
+            let answer = match std::io::stdin().lock().read_line(&mut line) {
+                Ok(0) | Err(_) => None,
+                Ok(_) => Some(line),
+            };
+            let _ = tx.send(answer);
+        })
+        .ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs_f64(seconds);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            eprintln!();
+            return None;
+        }
+        match rx.recv_timeout(left.min(IDLE_EVERY)) {
+            Ok(answer) => {
+                let approved = answer.as_deref().is_some_and(|a| {
+                    let a = a.trim().to_ascii_lowercase();
+                    a.is_empty() || a == "y" || a == "yes"
+                });
+                return answer.map(|_| approved);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if !idle() {
+                    return None;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

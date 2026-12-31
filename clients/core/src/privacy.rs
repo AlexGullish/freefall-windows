@@ -605,6 +605,31 @@ fn number(found: Found) -> Vec<AxElement> {
         .collect()
 }
 
+/// Frames of the password fields in the bound target's tree, in the frame
+/// pixels the tree was read in. Only roles and frames; never values. Nothing
+/// under a password field is read (its subtree is skipped).
+pub fn secure_rects(roots: &[AxNode], binding: TargetBinding) -> Vec<[i64; 4]> {
+    fn walk(n: &AxNode, binding: TargetBinding, out: &mut Vec<[i64; 4]>) {
+        if n.owner != Some(binding) {
+            return;
+        }
+        if n.secure {
+            if n.rect[2] > 0 && n.rect[3] > 0 {
+                out.push(n.rect);
+            }
+            return;
+        }
+        for c in &n.children {
+            walk(c, binding, out);
+        }
+    }
+    let mut out = Vec::new();
+    for r in roots {
+        walk(r, binding, &mut out);
+    }
+    out
+}
+
 /// Whether typing would land in a password field of the bound target: one
 /// that has keyboard focus, or the one under `clicked` (the last click, in
 /// the frame pixels the tree was read in). Only roles, frames and focus are

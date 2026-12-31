@@ -6,7 +6,9 @@ WebSocket like the macOS app does.
 
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
+                 [--mode dry-run|background|guide|drive] [--private APP] [--seconds N]
+                 [--yes] [--drive-consent] [--confirm yes|no]
+                 [--confirmations on|off] [--show-password-managers]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -69,6 +71,8 @@ $env:CARGO_TARGET_DIR = "C:\ft"
 | Act, drive | `SendInput`, every record tagged `EVENT_TAG` in `dwExtraInfo`; typed text goes one character per call with a 15 ms pause at every length (one burst lost and repeated characters in Windows 11 Notepad, and squeezing long lines down to 6 ms still corrupted 2,000-character runs, public #939); the brain refuses a Drive `type` line over 1,000 characters (about 15 s) and tells the model to split it; before each character after the first, a user key or button press, a scroll, lost hooks, a held modifier or another window in front stops the line and lets go of held keys; refused while the user holds left or right Shift, Ctrl, Alt or Win (keys the agent holds itself are left out); in Private mode every point and press must be on the target's window and keys go out only while it is in front; punctuation through `VkKeyScanExW` on the foreground layout | `keys.rs` (`drive`, `pace_typing`, `modifier_guard`, `require_on_target`) |
 | Held keys and buttons | what the agent holds (`hold control`, `hold mouse`) is tracked and let go of on Esc twice, takeover, `release all`, a `SendInput` that Windows cuts short (including a character left half typed) and exit; `computer.input.nack` lists what was released | core `plan::Held`, `Input::release_all`; `keys.rs` |
 | Esc twice, takeover | `WH_KEYBOARD_LL` and `WH_MOUSE_LL` on their own thread, never swallowing input; the session polls them between brain messages and before every command; if the hook loop fails (`GetMessageW` returns -1) the session stops as if Esc was pressed twice | `hooks.rs`, core `safety.rs`, `session.rs` (`poll_user`) |
+| Confirmations | `confirm.request` asks in the terminal (Enter allows, `n` or a timeout denies; the countdown is clamped to 10 s, and EOF, no terminal or `--confirm no` denies); `--confirm yes|no` answers automatically, `--confirmations off` tells the brain only quit and close still ask | core `safety.rs`, `consent.rs`, `session.rs`, `runner.rs` |
+| Drawing layer | one click-through layered window per display (`UpdateLayeredWindow`, 32bpp premultiplied DIB, GDI+ shapes, ink, pills, badges, cards and the markdown answer card); hover close button, left click dismisses, right click opens the drawing menu, answer card Copy copies plain text to the clipboard and a click dismisses; one Esc clears all drawings; tray icon pauses/resumes drawing and erases all; never posts input; full-screen capture includes the layer (`draw`, plus `draw.visible`; Private mode captures only the bound app's windows, so no `draw.visible`) | `drawlayer.rs` (geometry, layout, hit test, answer blocks), `win/overlay.rs` (windows, events, menu, tray), `win/overlay_paint.rs` (GDI+ painting), core `draw.rs`, `session.rs` |
 
 Esc twice stops the session in every mode. Takeover (user input interrupting
 the agent) applies while commands run or the agent holds a key or button,
@@ -80,11 +84,15 @@ has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `freefall-windows`. The client says so before the first frame.
 
-Drive mode needs a consent UI the headless binary does not have, so
-`freefall-windows` refuses `--mode drive` today (TODO in
-`clients/core/src/runner.rs`). The drive fixes above are tested with fakes on
-any OS and, on the Windows runner, by `tests/e2e_windows.rs`; none has run on
-a real desktop yet.
+Drive mode moves the real pointer, so `--mode drive` needs
+`--drive-consent`; without it the run is refused with "drive mode needs
+--drive-consent (it moves your real pointer)", as on macOS. The consent is
+sent in `session.create` (`drive_consent`) and in `client.state`. Confirmations
+from the brain (`confirm.request`) are shown in the terminal in a real run
+(Enter allows, `n` or a timeout denies, safe default deny) or answered by
+`--confirm yes|no`; `--confirmations off` mirrors the macOS setting. The drive
+fixes above are tested with fakes on any OS and, on the Windows runner, by
+`tests/e2e_windows.rs`.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms

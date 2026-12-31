@@ -96,6 +96,43 @@ fn session_with(
     (c, brain, handles)
 }
 
+/// A session whose fake backends have (or do not have) a drawing layer.
+fn session_with_layers(
+    mode: Mode,
+    private: bool,
+    overlay: bool,
+    visible: bool,
+    tweak: impl FnOnce(&mut ClientConfig),
+) -> (Client<MemTransport>, Brain, FakeHandles, Value) {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, handles) = if overlay {
+        fakes::backends_with_overlay(private.then_some(APP), visible)
+    } else {
+        fakes::backends(private.then_some(APP))
+    };
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = mode;
+    if private {
+        cfg.scope = CaptureScope::Private {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+    }
+    tweak(&mut cfg);
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    assert_eq!(create["mode"], json!(mode.as_str()));
+    (c, brain, handles, create)
+}
+
+fn discard(brain: &mut Brain) {
+    while brain.0.recv(Duration::ZERO).unwrap().is_some() {}
+}
+
 fn command(brain: &mut Brain, c: &mut Client<MemTransport>, cmds: Value) -> Vec<Value> {
     brain.say("computer.commands", json!({ "cmds": cmds }));
     c.pump(T).unwrap();
@@ -284,6 +321,72 @@ fn full_screen_dry_run_plans_and_posts_nothing() {
     assert_eq!(r[5]["error"], json!("no_target_app"));
     assert!(h.posted.borrow().is_empty(), "dry-run never posts");
     assert!(h.ax_reads.borrow().is_empty(), "no app is read without a target");
+}
+
+#[test]
+fn session_create_reports_confirmations_and_drive_consent_like_macos() {
+    let make = |tweak: &dyn Fn(&mut ClientConfig)| {
+        let (client_end, brain_end) = mem_pair();
+        let mut brain = Brain(brain_end);
+        brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+        let mut cfg = ClientConfig::new("freefall-windows/0.1");
+        tweak(&mut cfg);
+        let mut c = Client::new(cfg, client_end, fakes::backends(None).0);
+        c.start(Duration::from_secs(1)).unwrap();
+        let create = brain.expect("session.create");
+        (create, brain)
+    };
+    let (create, _) = make(&|_| {});
+    assert_eq!(create["drive_consent"], json!(false));
+    assert_eq!(create.get("confirmations"), None, "true is the default and omitted");
+    let (create, _) = make(&|cfg| {
+        cfg.drive_consent = true;
+        cfg.confirmations = false;
+    });
+    assert_eq!(create["drive_consent"], json!(true));
+    assert_eq!(create["confirmations"], json!(false));
+}
+
+#[test]
+fn confirmations_ask_the_user_with_the_clamped_countdown() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    c.set_confirm_ask(Box::new(move |r, wait_s, idle| {
+        log.borrow_mut().push((r.summary.clone(), wait_s));
+        // The real asker reads the brain socket and watches the user here.
+        assert!(idle());
+        Some(true)
+    }));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k1", "summary": "press return (send)", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(seen.borrow().as_slice(), &[("press return (send)".to_string(), 10.0)]);
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k1", "approved": true})
+    );
+    assert!(c.log.iter().any(|l| l.starts_with("confirm true: press return (send)")));
+
+    // An asker that times out or is cancelled (None) denies safely.
+    c.set_confirm_ask(Box::new(|_r, wait_s, _idle| {
+        assert_eq!(wait_s, 5.0);
+        None
+    }));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k2", "summary": "delete it", "countdown_s": 5}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k2", "approved": false})
+    );
 }
 
 #[test]
@@ -2037,4 +2140,385 @@ fn only_full_screen_drive_checks_the_frame_layout() {
         assert!(h.frames_sent.borrow().is_empty(), "{mode:?}");
         assert!(h.frames_checked.borrow().is_empty(), "{mode:?}");
     }
+}
+
+#[test]
+fn draw_capabilities_are_advertised_only_with_an_overlay() {
+    let (_c, _b, _h, create) = session_with_layers(Mode::DryRun, false, false, false, |_| {});
+    let caps = create["capabilities"].as_array().unwrap();
+    assert!(!caps.contains(&json!("draw")), "{caps:?}");
+    assert!(!caps.contains(&json!("draw.visible")), "{caps:?}");
+
+    let (_c, _b, _h, create) = session_with_layers(Mode::DryRun, false, true, false, |_| {});
+    let caps = create["capabilities"].as_array().unwrap();
+    assert!(caps.contains(&json!("draw")), "{caps:?}");
+    assert!(!caps.contains(&json!("draw.visible")), "{caps:?}");
+
+    let (_c, _b, _h, create) = session_with_layers(Mode::DryRun, false, true, true, |_| {});
+    let caps = create["capabilities"].as_array().unwrap();
+    assert!(caps.contains(&json!("draw")), "{caps:?}");
+    assert!(caps.contains(&json!("draw.visible")), "{caps:?}");
+
+    // Private frames hold only the bound app's windows, never the layer.
+    let (_c, _b, _h, create) = session_with_layers(Mode::DryRun, true, true, true, |_| {});
+    let caps = create["capabilities"].as_array().unwrap();
+    assert!(caps.contains(&json!("draw")), "{caps:?}");
+    assert!(!caps.contains(&json!("draw.visible")), "{caps:?}");
+}
+
+#[test]
+fn draw_lines_ack_on_the_overlay_without_posting_input_in_every_mode() {
+    for mode in [Mode::DryRun, Mode::Guide] {
+        let (mut c, mut brain, h, _) = session_with_layers(mode, true, true, false, |_| {});
+        assert!(c.capture_once().unwrap());
+        discard(&mut brain);
+        let before = h.posted.borrow().len();
+        let r = command(
+            &mut brain,
+            &mut c,
+            json!([
+                {"cmd_id": "d1", "line": "box 100 100 200 100 @b1 keep", "frame_seq": 1, "mode": mode.as_str()},
+                {"cmd_id": "d2", "line": "circle 300 300 50", "frame_seq": 1, "mode": mode.as_str()},
+                {"cmd_id": "d3", "line": "clear", "frame_seq": 1, "mode": mode.as_str()},
+                {"cmd_id": "d4", "line": "click 10 10", "frame_seq": 1, "mode": mode.as_str()},
+            ]),
+        );
+        for (i, id) in ["d1", "d2", "d3"].iter().enumerate() {
+            assert_eq!(r[i]["ok"], json!(true), "{mode:?} {id}: {}", r[i]);
+            assert_eq!(r[i]["observed"]["via"], json!("overlay"), "{mode:?} {id}: {}", r[i]);
+        }
+        if mode == Mode::Guide {
+            assert_eq!(r[3]["ok"], json!(false), "{mode:?}: {}", r[3]);
+        } else {
+            assert_eq!(r[3]["observed"]["via"], json!("dry-run"), "{mode:?}: {}", r[3]);
+        }
+        assert_eq!(h.posted.borrow().len(), before, "{mode:?}: drawings post no input");
+        assert!(h.overlay_synced.borrow().is_empty(), "clear wiped the board");
+    }
+}
+
+#[test]
+fn draw_without_an_overlay_is_parsed_and_acknowledged() {
+    let (mut c, mut brain, h, _) = session_with_layers(Mode::DryRun, true, false, false, |_| {});
+    assert!(c.capture_once().unwrap());
+    discard(&mut brain);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "d1", "line": "box 100 100 200 100", "frame_seq": 1, "mode": "dry-run"},
+            {"cmd_id": "d2", "line": "clear", "frame_seq": 1, "mode": "dry-run"},
+            {"cmd_id": "d3", "line": "box 100 100", "frame_seq": 1, "mode": "dry-run"},
+            {"cmd_id": "d4", "line": "clear now", "frame_seq": 1, "mode": "dry-run"},
+        ]),
+    );
+    assert_eq!(r[0]["observed"]["via"], json!("overlay"), "{}", r[0]);
+    assert_eq!(r[1]["observed"]["via"], json!("overlay"), "{}", r[1]);
+    assert!(r[2]["error"].as_str().unwrap().starts_with("bad_command: "), "{}", r[2]);
+    assert_eq!(r[3]["error"], json!("bad_command: clear takes no arguments"));
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
+fn draw_places_maps_erases_and_replaces_drawings() {
+    let (mut c, mut brain, h, _) = session_with_layers(Mode::DryRun, true, true, false, |_| {});
+    assert!(c.capture_once().unwrap());
+    discard(&mut brain);
+    // Private mapping: frame 1280x800 -> region [100, 100, 800, 500], scale 0.625.
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "d1", "line": "box 100 100 200 100 @b1 keep", "frame_seq": 1, "mode": "dry-run"}]),
+    );
+    assert_eq!(r[0]["observed"]["via"], json!("overlay"), "{}", r[0]);
+    {
+        let synced = h.overlay_synced.borrow();
+        assert_eq!(synced.len(), 1);
+        let item = &synced[0];
+        assert_eq!(item.spec.id.as_deref(), Some("b1"));
+        assert!(item.keep());
+        let [x, y, w, hh] = item.place.rect;
+        assert!((x - 155.75).abs() < 1e-6, "{x}");
+        assert!((y - 156.5).abs() < 1e-6, "{y}");
+        assert!((w - 127.5).abs() < 1e-6, "{w}");
+        assert!((hh - 64.5).abs() < 1e-6, "{hh}");
+    }
+    // Replacing the same @id leaves one drawing.
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "d2", "line": "circle 300 300 50 @b1 keep", "frame_seq": 1, "mode": "dry-run"}]),
+    );
+    assert_eq!(r[0]["observed"]["via"], json!("overlay"), "{}", r[0]);
+    assert_eq!(h.overlay_synced.borrow().len(), 1);
+    assert_eq!(h.overlay_synced.borrow()[0].spec.shape, freefall_client_core::draw::DrawShape::Circle);
+    // Erase by name.
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "d3", "line": "erase @b1", "frame_seq": 1, "mode": "dry-run"}]),
+    );
+    assert_eq!(r[0]["observed"]["via"], json!("overlay"), "{}", r[0]);
+    assert!(h.overlay_synced.borrow().is_empty());
+    // Erase by rectangle touches the drawing under it, not one far away.
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "d4", "line": "box 100 100 100 100 @near keep", "frame_seq": 1, "mode": "dry-run"},
+            {"cmd_id": "d5", "line": "box 900 600 100 100 @far keep", "frame_seq": 1, "mode": "dry-run"},
+            {"cmd_id": "d6", "line": "erase 100 100 100 100", "frame_seq": 1, "mode": "dry-run"},
+        ]),
+    );
+    for x in &r {
+        assert_eq!(x["observed"]["via"], json!("overlay"), "{x}");
+    }
+    let synced = h.overlay_synced.borrow();
+    assert_eq!(synced.len(), 1);
+    assert_eq!(synced[0].spec.id.as_deref(), Some("far"));
+}
+
+#[test]
+fn a_free_answer_lands_at_the_pointer_and_missing_mappings_are_refused() {
+    let (mut c, mut brain, h, _) = session_with_layers(Mode::Guide, false, true, false, |_| {});
+    *h.overlay_pointer.borrow_mut() = Some((500.0, 400.0));
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "a1", "line": "answer \"42\"", "mode": "guide"},
+            {"cmd_id": "b1", "line": "box 10 10 20 20", "mode": "guide"},
+            {"cmd_id": "a2", "line": "answer 10 10 \"42\"", "mode": "guide"},
+        ]),
+    );
+    assert_eq!(r[0]["observed"]["via"], json!("overlay"), "{}", r[0]);
+    {
+        let synced = h.overlay_synced.borrow();
+        assert_eq!(synced.len(), 2);
+        let item = &synced[0];
+        assert_eq!(item.place.rect, [500.0, 400.0, 0.0, 0.0]);
+        assert_eq!(item.place.anchor, (500.0, 400.0));
+        assert!(item.keep(), "an answer stays until erased or cleared");
+    }
+    assert_eq!(r[1]["error"], json!("no_frame_mapping"), "{}", r[1]);
+    // Any answer without a mapping falls back to the pointer too, as on macOS.
+    assert_eq!(r[2]["observed"]["via"], json!("overlay"), "{}", r[2]);
+    assert_eq!(h.overlay_synced.borrow()[1].place.rect, [500.0, 400.0, 0.0, 0.0]);
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
+fn draw_pause_refuses_new_drawings_but_erase_and_clear_still_work() {
+    let (mut c, mut brain, h, _) = session_with_layers(Mode::DryRun, true, true, false, |_| {});
+    assert!(c.capture_once().unwrap());
+    discard(&mut brain);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "d1", "line": "box 100 100 200 100 @b1 keep", "frame_seq": 1, "mode": "dry-run"}]),
+    );
+    assert_eq!(r[0]["observed"]["via"], json!("overlay"), "{}", r[0]);
+    h.overlay_paused.set(true);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "d2", "line": "circle 300 300 50", "frame_seq": 1, "mode": "dry-run"},
+            {"cmd_id": "d3", "line": "erase @b1", "frame_seq": 1, "mode": "dry-run"},
+            {"cmd_id": "d4", "line": "clear", "frame_seq": 1, "mode": "dry-run"},
+        ]),
+    );
+    assert_eq!(r[0]["error"], json!("draw_paused: the user turned drawing off"));
+    assert_eq!(r[1]["observed"]["via"], json!("overlay"), "{}", r[1]);
+    assert_eq!(r[2]["observed"]["via"], json!("overlay"), "{}", r[2]);
+    assert!(h.overlay_synced.borrow().is_empty());
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
+fn drawings_never_cover_a_password_field() {
+    let (mut c, mut brain, h, _) = session_with_layers(Mode::DryRun, true, true, false, |_| {});
+    *h.tree.borrow_mut() = vec![AxNode {
+        role: privacy::SECURE_ROLE.into(),
+        owner: Some(APP),
+        rect: [100, 100, 300, 100],
+        secure: true,
+        ..Default::default()
+    }];
+    assert!(c.capture_once().unwrap());
+    discard(&mut brain);
+    *h.overlay_pointer.borrow_mut() = Some((200.0, 200.0));
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "d1", "line": "box 100 100 300 100", "frame_seq": 1, "mode": "dry-run"},
+            {"cmd_id": "d2", "line": "answer \"42\"", "frame_seq": 1, "mode": "dry-run"},
+            {"cmd_id": "d3", "line": "box 600 500 50 50", "frame_seq": 1, "mode": "dry-run"},
+        ]),
+    );
+    assert_eq!(r[0]["error"], json!("draw_secure_field: never drawn over a password field"), "{}", r[0]);
+    // A free answer (placed by the client at the pointer) skips the lookup, as on macOS.
+    assert_eq!(r[1]["observed"]["via"], json!("overlay"), "{}", r[1]);
+    assert_eq!(r[2]["observed"]["via"], json!("overlay"), "{}", r[2]);
+    assert_eq!(h.overlay_synced.borrow().len(), 2);
+}
+
+#[test]
+fn draw_on_an_element_follows_its_frame_and_refuses_a_stale_one() {
+    let (mut c, mut brain, h, _) = session_with_layers(Mode::DryRun, true, true, false, |_| {});
+    *h.tree.borrow_mut() = vec![button("Go", [100, 100, 200, 50], true)];
+    assert!(c.capture_once().unwrap());
+    discard(&mut brain);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{
+            "cmd_id": "d1", "line": "box #1 @e keep", "frame_seq": 1, "mode": "dry-run",
+            "element": {"table": "t1", "n": 1}
+        }]),
+    );
+    assert_eq!(r[0]["observed"]["via"], json!("overlay"), "{}", r[0]);
+    {
+        let synced = h.overlay_synced.borrow();
+        assert_eq!(synced.len(), 1);
+        let [x, y, w, hh] = synced[0].place.rect;
+        // Element [100,100,200,50] in frame pixels -> global [155.75,156.5,127.5,32.25], inset -4.
+        assert!((x - 151.75).abs() < 1e-6, "{x}");
+        assert!((y - 152.5).abs() < 1e-6, "{y}");
+        assert!((w - 135.5).abs() < 1e-6, "{w}");
+        assert!((hh - 40.25).abs() < 1e-6, "{hh}");
+        assert!(synced[0].on_element);
+    }
+    h.tree.borrow_mut()[0].rect = [120, 100, 200, 50];
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{
+            "cmd_id": "d2", "line": "box #1 @e keep", "frame_seq": 1, "mode": "dry-run",
+            "element": {"table": "t1", "n": 1}
+        }]),
+    );
+    assert_eq!(r[0]["error"], json!("stale_target"), "{}", r[0]);
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
+fn draw_limits_refuse_too_many_kept_drawings() {
+    let (mut c, mut brain, h, _) = session_with_layers(Mode::DryRun, true, true, false, |_| {});
+    assert!(c.capture_once().unwrap());
+    discard(&mut brain);
+    let cmds: Vec<Value> = (0..9)
+        .map(|i| {
+            json!({
+                "cmd_id": format!("d{i}"),
+                "line": format!("box 100 100 50 50 @k{i} keep"),
+                "frame_seq": 1,
+                "mode": "dry-run"
+            })
+        })
+        .collect();
+    let r = command(&mut brain, &mut c, json!(cmds));
+    for res in &r[..8] {
+        assert_eq!(res["observed"]["via"], json!("overlay"), "{res}");
+    }
+    assert_eq!(r[8]["ok"], json!(false), "{}", r[8]);
+    assert!(
+        r[8]["error"].as_str().unwrap().starts_with("draw_limit: "),
+        "{}",
+        r[8]
+    );
+    assert_eq!(h.overlay_synced.borrow().len(), 8);
+}
+
+#[test]
+fn draw_events_from_the_overlay_are_forwarded_to_the_brain() {
+    let (mut c, mut brain, h, _) = session_with_layers(Mode::DryRun, false, true, false, |_| {});
+    h.overlay_events.borrow_mut().push(
+        freefall_client_core::protocol::brain::DrawEvent {
+            kind: freefall_client_core::protocol::brain::DrawKind::Cleared,
+            ids: Some(vec!["a".into(), "b".into()]),
+            by: Some(freefall_client_core::protocol::brain::DrawBy::User),
+        },
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("draw.event"),
+        json!({"kind": "cleared", "ids": ["a", "b"], "by": "user"})
+    );
+    h.overlay_events.borrow_mut().push(
+        freefall_client_core::protocol::brain::DrawEvent {
+            kind: freefall_client_core::protocol::brain::DrawKind::Paused,
+            ids: None,
+            by: Some(freefall_client_core::protocol::brain::DrawBy::User),
+        },
+    );
+    c.pump(T).unwrap();
+    assert_eq!(
+        brain.expect("draw.event"),
+        json!({"kind": "paused", "by": "user"})
+    );
+}
+
+#[test]
+fn one_escape_clears_drawings_and_a_second_still_kills_the_session() {
+    let (mut c, mut brain, h, _) = session_with_layers(Mode::Guide, true, true, false, |_| {});
+    assert!(c.capture_once().unwrap());
+    discard(&mut brain);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "d1", "line": "box 100 100 200 100 @b1 keep", "frame_seq": 1, "mode": "guide"}]),
+    );
+    assert_eq!(r[0]["observed"]["via"], json!("overlay"), "{}", r[0]);
+    assert_eq!(h.overlay_synced.borrow().len(), 1);
+    let esc = |t| UserEvent {
+        kind: UserEventKind::KeyDown { escape: true },
+        tag: 0,
+        t,
+    };
+    assert_eq!(c.on_user_event(esc(1.0)).unwrap(), Decision::Ignore);
+    assert_eq!(
+        brain.expect("draw.event"),
+        json!({"kind": "cleared", "ids": ["b1"], "by": "user"})
+    );
+    assert!(h.overlay_synced.borrow().is_empty(), "the overlay was wiped");
+    assert!(!c.stopped(), "one Esc never stops the session");
+    // A second Esc without drawings still stops everything, in any mode.
+    assert_eq!(c.on_user_event(esc(1.3)).unwrap(), Decision::KillAll);
+    assert_eq!(
+        brain.expect("computer.input.nack"),
+        json!({"scope": "escape", "cmd_ids": [], "released": []})
+    );
+    assert!(c.stopped());
+}
+
+#[test]
+fn draw_on_an_element_refuses_a_mismatched_or_missing_element() {
+    let (mut c, mut brain, h, _) = session_with_layers(Mode::DryRun, true, true, false, |_| {});
+    *h.tree.borrow_mut() = vec![button("Go", [100, 100, 200, 50], true)];
+    assert!(c.capture_once().unwrap());
+    discard(&mut brain);
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {
+                "cmd_id": "d1", "line": "box #1 @e keep", "frame_seq": 1, "mode": "dry-run",
+                "element": {"table": "t1", "n": 2}
+            },
+            {
+                "cmd_id": "d2", "line": "box #1 @e keep", "frame_seq": 1, "mode": "dry-run"
+            },
+            {
+                "cmd_id": "d3", "line": "box #1 @e keep", "frame_seq": 1, "mode": "dry-run",
+                "element": {"table": "t99", "n": 1}
+            },
+        ]),
+    );
+    for res in &r {
+        assert_eq!(res["error"], json!("stale_target"), "{res}");
+    }
+    assert!(h.overlay_synced.borrow().is_empty());
+    assert!(h.posted.borrow().is_empty());
 }

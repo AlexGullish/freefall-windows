@@ -134,6 +134,20 @@ pub enum ConfirmPolicy {
     Approve,
 }
 
+/// How long a confirmation waits before it is denied. Mirror of Swift
+/// `ClientSession.confirmWait(requested:limit:)`: a missing or nonsense
+/// request falls back to the limit (10 s by default), and nothing waits
+/// longer than the limit.
+pub fn confirm_wait(requested: f64, limit: f64) -> f64 {
+    let cap = if limit.is_finite() && limit > 0.0 { limit } else { 10.0 };
+    let asked = if requested.is_finite() && requested > 0.0 {
+        requested
+    } else {
+        cap
+    };
+    asked.min(cap)
+}
+
 /// May a command with `cmd_mode` run in a session in `session_mode`?
 /// Err is the `bad_command` reason sent back.
 pub fn check_mode(session_mode: Mode, cmd_mode: Option<Mode>, drive_consent: bool, bound: bool) -> Result<(), String> {
@@ -226,5 +240,19 @@ mod tests {
         );
         assert!(check_mode(Mode::Guide, Some(Mode::Guide), true, true).is_err());
         assert_eq!(ConfirmPolicy::default(), ConfirmPolicy::Deny);
+    }
+
+    #[test]
+    fn confirm_wait_caps_requested_and_falls_back_to_ten_seconds() {
+        assert_eq!(confirm_wait(5.0, 10.0), 5.0);
+        assert_eq!(confirm_wait(60.0, 10.0), 10.0);
+        assert_eq!(confirm_wait(0.0, 10.0), 10.0);
+        assert_eq!(confirm_wait(f64::NAN, 10.0), 10.0);
+        assert_eq!(confirm_wait(-1.0, 10.0), 10.0);
+        assert_eq!(confirm_wait(f64::INFINITY, 10.0), 10.0);
+        assert_eq!(confirm_wait(3.0, 0.0), 3.0);
+        assert_eq!(confirm_wait(30.0, 0.0), 10.0);
+        assert_eq!(confirm_wait(f64::NAN, f64::NAN), 10.0);
+        assert_eq!(confirm_wait(20.0, 5.0), 5.0);
     }
 }

@@ -2,8 +2,9 @@
 //!
 //! ```text
 //! freefall-windows [--fake] [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-//!                  [--mode dry-run|background|guide] [--private NAME] [--seconds N]
-//!                  [--yes] [--show-password-managers]
+//!                  [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N]
+//!                  [--yes] [--drive-consent] [--confirm yes|no]
+//!                  [--confirmations on|off] [--show-password-managers]
 //! ```
 //!
 //! Password manager windows are blacked out of every frame unless
@@ -11,8 +12,11 @@
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
-//! captured or touched. Without `--fake` the OS backends are used once they
-//! exist. A headless client denies every confirmation.
+//! captured or touched. Drive moves the real pointer and needs
+//! `--drive-consent`, as the macOS client does. Without `--fake` the OS
+//! backends are used once they exist. A real run asks about confirmations in
+//! its terminal (Enter approves, n or a timeout denies); `--confirm yes|no`
+//! sets an automatic policy and a client with no terminal denies.
 
 use std::time::{Duration, Instant};
 
@@ -23,7 +27,8 @@ use crate::fakes;
 use crate::owner;
 use crate::privacy::{CaptureScope, TargetBinding, WindowInfo, private_display};
 use crate::protocol::{BrainEvent, DEFAULT_BRAIN_URL, DisplayInfo, Mode};
-use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, UserMonitor};
+use crate::safety::ConfirmPolicy;
+use crate::session::{ANOTHER_FREEFALL, Client, ClientConfig, ConfirmAsk, UserMonitor};
 use crate::transport::{Transport, WsTransport};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +45,15 @@ pub struct Args {
     /// Send password manager windows as they are (`--show-password-managers`);
     /// by default every frame blacks them out.
     pub show_password_managers: bool,
+    /// Accept that Drive mode moves the real pointer (`--drive-consent`).
+    /// Without it `--mode drive` is refused, as on macOS.
+    pub drive_consent: bool,
+    /// `--confirm yes|no`: answer confirmations automatically. None asks in
+    /// the terminal (or denies when no one can answer).
+    pub confirm: Option<bool>,
+    /// `--confirmations on|off`: false tells the brain only quit and close
+    /// shortcuts still ask (the brain-side safety rules still apply).
+    pub confirmations: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -52,6 +66,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         seconds: 30,
         yes: false,
         show_password_managers: false,
+        drive_consent: false,
+        confirm: None,
+        confirmations: true,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -71,20 +88,32 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
             "--show-password-managers" => a.show_password_managers = true,
+            "--drive-consent" => a.drive_consent = true,
+            "--confirm" => {
+                a.confirm = Some(match value()?.as_str() {
+                    "yes" => true,
+                    "no" => false,
+                    other => return Err(format!("--confirm takes yes or no, not {other:?}")),
+                });
+            }
+            "--confirmations" => {
+                a.confirmations = match value()?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    other => return Err(format!("--confirmations takes on or off, not {other:?}")),
+                };
+            }
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    // Drive moves the real pointer through SendInput, with the fixes from the
+    // #55 review in place (held keys released on Esc twice, takeover, a
+    // cut-short SendInput and exit; takeover before every command; Private
+    // mode points and keys kept on the target). As on macOS, the user has to
+    // say so explicitly on the command line.
+    if a.mode == Mode::Drive && !a.drive_consent {
+        return Err("drive mode needs --drive-consent (it moves your real pointer)".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -123,8 +152,10 @@ fn startup_private_display(
 const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
      (for several tasks, put them in one --text as a numbered list, one task per line)";
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--drive-consent] [--confirm yes|no] [--confirmations on|off] [--show-password-managers]
 Without --text, check the brain connection and exit. The default mode is dry-run.
+--drive-consent is required for --mode drive (it moves your real pointer).
+--confirm yes|no answers confirmations automatically; otherwise a real run asks in the terminal.
 --fake uses a simulated desktop. It does not select an offline model.";
 
 /// Handle help and argument errors before opening any desktop backend.
@@ -228,6 +259,9 @@ pub struct RunHooks {
     /// regular check, so a hidden window's hold reaches the brain within a
     /// read, not up to a second later (public #3401). None: regular checks only.
     pub window_changed: Option<WindowChanged>,
+    /// Asks the user about `confirm.request` lines. None: the configured
+    /// `--confirm` policy answers, or a real run asks in its terminal.
+    pub confirm_ask: Option<ConfirmAsk>,
 }
 
 /// See [`RunHooks::window_changed`].
@@ -243,6 +277,7 @@ impl RunHooks {
             consent: None,
             owner_token: None,
             window_changed: None,
+            confirm_ask: None,
         }
     }
 }
@@ -280,6 +315,12 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    cfg.drive_consent = a.drive_consent;
+    cfg.confirmations = a.confirmations;
+    cfg.confirm = match a.confirm {
+        Some(true) => ConfirmPolicy::Approve,
+        Some(false) | None => ConfirmPolicy::Deny,
+    };
     cfg.hide_password_managers = !a.show_password_managers;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -308,6 +349,13 @@ pub fn run_with_output(
     let windows_probe = a.fake && a.text.is_none() && cfg.platform.as_deref() == Some("windows");
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(ask) = hooks.confirm_ask.take() {
+        c.set_confirm_ask(ask);
+    } else if a.confirm.is_none() && !a.fake {
+        c.set_confirm_ask(Box::new(|r, wait_s, idle| {
+            consent::ask_terminal_confirm(&r.summary, wait_s, idle)
+        }));
+    }
     let created = c.start(Duration::from_secs(5))?;
     // The Windows Start menu check shows its stdout: only the missing key
     // hint, nothing else, and like any bare launch it sends no frame.
@@ -1779,14 +1827,22 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_is_the_default_and_drive_is_refused() {
+    fn dry_run_is_the_default_and_drive_needs_explicit_consent() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
             (a.mode, a.fake, a.brain.as_str()),
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        let refused = parse_args(&s(&["--mode", "drive"])).unwrap_err();
+        assert!(refused.contains("--drive-consent"), "{refused}");
+        let drive = parse_args(&s(&["--mode", "drive", "--drive-consent"])).unwrap();
+        assert_eq!((drive.mode, drive.drive_consent), (Mode::Drive, true));
+        assert_eq!(parse_args(&s(&["--confirm", "yes"])).unwrap().confirm, Some(true));
+        assert_eq!(parse_args(&s(&["--confirm", "no"])).unwrap().confirm, Some(false));
+        assert!(parse_args(&s(&["--confirm", "maybe"])).is_err());
+        assert!(!parse_args(&s(&["--confirmations", "off"])).unwrap().confirmations);
+        assert!(parse_args(&s(&["--confirmations", "maybe"])).is_err());
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()

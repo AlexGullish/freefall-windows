@@ -23,6 +23,7 @@
 
 pub mod background;
 pub mod brain;
+pub mod drawlayer;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
@@ -160,6 +161,7 @@ fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
         window_changed: None,
+        confirm_ask: None,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -172,6 +174,7 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         consent: Some(Gate::terminal(a.yes)),
         owner_token,
         window_changed: None,
+        confirm_ask: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

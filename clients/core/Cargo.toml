@@ -13,6 +13,7 @@ serde_json.workspace = true
 tungstenite.workspace = true
 freefall-protocol.workspace = true
 getrandom.workspace = true
+regex.workspace = true
 
 [dev-dependencies]
 # Test only: the key alias table here must match the Rust brain's

@@ -16,11 +16,11 @@
 //! That holds for key names too: `press pgdn` is `press pagedown`
 //! (`KEY_ALIASES`). Element lines always arrive in the form above.
 //!
-//! TODO(draw): drawing on screen (box, circle, arrow, step, label, card, pen,
-//! marker, erase, clear, answer; `x-draw` in protocol/freefall-protocol.v1.json
-//! and docs/draw.md) is not implemented on Windows and Linux yet. These clients
-//! do not send the `draw` capability, so the brain sends them only `point` and
-//! the v1 ink lines; an overlay per display, the checks and `draw.event` come later.
+//! Draw lines (box, circle, arrow, step, label, card, pen, marker, erase,
+//! clear, answer; `x-draw` in protocol/freefall-protocol.v1.json) parse here
+//! through [`crate::draw`]; they never post input.
+
+use crate::draw;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -91,6 +91,11 @@ pub enum Line {
     NoInput {
         verb: String,
     },
+    /// A draw line (box, circle, arrow, pen, card, answer ...): never posts
+    /// input; acknowledged by the overlay (`observed.via="overlay"`).
+    Draw(draw::DrawSpec),
+    /// `clear`: clears ink and drawings on the overlay.
+    Clear,
 }
 
 pub const MAX_TYPE_CHARS: usize = 2_000;
@@ -115,7 +120,14 @@ impl Line {
         }
     }
     pub fn posts_input(&self) -> bool {
-        !matches!(self, Line::NoInput { .. } | Line::Wait { .. })
+        !matches!(
+            self,
+            Line::NoInput { .. } | Line::Wait { .. } | Line::Draw(_) | Line::Clear
+        )
+    }
+    /// Drawings: acknowledged by the overlay, never posted as input.
+    pub fn is_draw(&self) -> bool {
+        matches!(self, Line::Draw(_) | Line::Clear)
     }
 }
 
@@ -166,7 +178,7 @@ fn is_quoted(s: &str) -> bool {
 /// The text of a line: quoted (`"` or `'`, with `\\ \" \' \n \t` escapes) or as
 /// written. An unknown escape stays as it is, so the client types exactly the
 /// text the brain checked.
-fn unquote(s: &str) -> Result<String, String> {
+pub(crate) fn unquote(s: &str) -> Result<String, String> {
     let s = s.trim();
     let Some(quote) = s.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
         return Ok(s.into());
@@ -310,21 +322,45 @@ fn canonical(verb: &str) -> &str {
 }
 
 pub fn parse(line: &str) -> Result<Line, String> {
+    parse_frame(line, None)
+}
+
+/// Parse a line with the frame it was written for (`size` in pixels): draw
+/// bounds are checked against it when a mapping exists (`None`: coordinates
+/// only have to be non-negative, as the Python and Swift parsers do).
+pub fn parse_frame(line: &str, size: Option<(i64, i64)>) -> Result<Line, String> {
     let line = line.trim();
     let end = line
         .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
         .unwrap_or(line.len());
-    let (word, rest) = line.split_at(end);
+    let (word_raw, rest) = line.split_at(end);
     if rest.starts_with(is_word) {
         return Err(format!(
             "unknown verb {}",
             line.split_whitespace().next().unwrap_or_default()
         ));
     }
-    let word = word.to_ascii_lowercase();
+    let word = word_raw.to_ascii_lowercase();
     let right = matches!(word.as_str(), "rightclick" | "right_click");
     let verb = canonical(&word);
     let rest = rest.trim();
+    if draw::is_draw_verb(verb) {
+        if verb == "clear" {
+            if rest.is_empty() {
+                return Ok(Line::Clear);
+            }
+            return Err("clear takes no arguments".into());
+        }
+        let dverb = draw::de_alias(verb).unwrap_or(verb);
+        let in_bounds = |x: i64, y: i64| match size {
+            Some((w, h)) => (0..w).contains(&x) && (0..h).contains(&y),
+            None => x >= 0 && y >= 0,
+        };
+        return match draw::parse(dverb, word_raw, rest, size, in_bounds)? {
+            Some(spec) => Ok(Line::Draw(spec)),
+            None => Err(format!("unknown verb {}", line.split_whitespace().next().unwrap_or_default())),
+        };
+    }
     if verb == "focus" || (matches!(verb, "press" | "click" | "type") && rest.starts_with('#')) {
         return element(verb, right, rest);
     }
